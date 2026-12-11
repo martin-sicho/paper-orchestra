@@ -26,7 +26,10 @@ import threading
 
 import dotenv
 
+import pymupdf  # type: ignore
+
 from utils.common_utils import get_image_mime_type
+from utils.openai_utils import call_openai_models_with_content
 
 dot_file = os.path.join(os.path.dirname(__file__), "../.env")
 dotenv.load_dotenv(dot_file)
@@ -157,6 +160,48 @@ def parse_gemini_json_latex_response(response_text: str) -> Dict[str, Any]:
     return json.dumps(result)
 
 
+# Gemini-only generation config keys with no Chat Completions equivalent.
+_UNSUPPORTED_OPENAI_CONFIG_KEYS = {
+    "tools",
+    "thinking_config",
+    "response_modalities",
+    "image_config",
+    "candidate_count",
+    "safety_settings",
+}
+
+
+def _gemini_part_to_openai(part) -> list[dict]:
+    """Converts one Gemini content item to OpenAI Chat Completions content parts."""
+    if isinstance(part, str):
+        return [{"type": "text", "text": part}]
+    if isinstance(part, types.Content):
+        converted = []
+        for sub_part in part.parts or []:
+            converted.extend(_gemini_part_to_openai(sub_part))
+        return converted
+    if getattr(part, "text", None) is not None:
+        return [{"type": "text", "text": part.text}]
+    inline_data = getattr(part, "inline_data", None)
+    if inline_data is not None and inline_data.data is not None:
+        mime_type = inline_data.mime_type or "application/octet-stream"
+        if mime_type == "application/pdf":
+            # Chat Completions has no portable PDF input: send the extracted text.
+            with pymupdf.open(stream=inline_data.data, filetype="pdf") as doc:
+                pdf_text = "".join(page.get_text() for page in doc)
+            return [{"type": "text", "text": pdf_text}]
+        if mime_type.startswith("image/"):
+            b64_data = base64.b64encode(inline_data.data).decode("utf-8")
+            return [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime_type};base64,{b64_data}"},
+                }
+            ]
+        raise ValueError(f"Unsupported inline data type for OpenAI: {mime_type}")
+    raise ValueError(f"Unsupported Gemini content part for OpenAI: {part!r}")
+
+
 def call_gemini_with_contents(
     contents: types.Content,
     model_name: str,
@@ -167,63 +212,39 @@ def call_gemini_with_contents(
     check_parsed_response_not_none: bool = True,
 ):
     """
-    Calls the Gemini API (text-only) with retry logic and exponential backoff.
+    Sends a Gemini-style request through the OpenAI-compatible client.
+
+    All text models are served by the endpoint configured with OPENAI_BASE_URL,
+    so the Gemini contents and generation configs are translated to Chat
+    Completions messages here. Gemini-only options such as the Google Search
+    tool are dropped with a warning.
     """
+    if not isinstance(contents, (list, tuple)):
+        contents = [contents]
+    openai_content = []
+    for part in contents:
+        openai_content.extend(_gemini_part_to_openai(part))
 
-    raw_response = None
-    parsed_response = None
+    configs = dict(generation_configs) if generation_configs else {}
+    system_prompt = configs.pop("system_instruction", None)
+    if "max_output_tokens" in configs:
+        configs["max_tokens"] = configs.pop("max_output_tokens")
+    dropped = sorted(k for k in configs if k in _UNSUPPORTED_OPENAI_CONFIG_KEYS)
+    for key in dropped:
+        configs.pop(key)
+    if dropped:
+        print(f"Warning: ignoring Gemini-only generation configs: {dropped}")
 
-    genai_client = get_genai_client()
-    for attempt in range(max_retries):
-        try:
-            response = genai_client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(**generation_configs),
-            )
-
-            if not response or not hasattr(response, "text") or response.text is None:
-                raise ValueError("Incomplete response from Gemini API or empty text")
-
-            raw_response = response.text
-            parsed_response = result_parsing_func(raw_response)
-
-            if check_parsed_response_not_none:
-                assert (
-                    parsed_response is not None
-                ), f"Parsed response is None, Here is the raw response:\n{raw_response}"
-
-            return {
-                "raw_response": raw_response,
-                "parsed_response": parsed_response,
-            }
-
-        except Exception as e:
-            error_msg = str(e)
-            print(
-                f"Warning: Gemini API call failed on attempt {attempt + 1} of {max_retries}. Error: {error_msg}",
-            )
-
-            if (
-                "maximum number of tokens allowed" in error_msg.lower()
-                or "400 bad request" in error_msg.lower()
-                or "code: 400" in error_msg.lower()
-                or "400 invalid_argument" in error_msg.lower()
-            ):
-                print("Detected input token count exceed. Not retrying.")
-                raise e
-
-            if attempt + 1 == max_retries:
-                print(f"Error: All {max_retries} retry attempts failed.")
-                raise e
-
-            delay = base_interval_sec * (2 ** (attempt - 1)) if attempt > 0 else 0
-            print(f"Retrying in {delay} seconds...")
-            if delay > 0:
-                time.sleep(delay)
-
-    print("Error: Exited retry loop unexpectedly.")
-    return {"raw_response": raw_response, "parsed_response": parsed_response}
+    return call_openai_models_with_content(
+        content=openai_content,
+        model_name=model_name,
+        max_retries=max_retries,
+        base_interval_sec=base_interval_sec,
+        result_parsing_func=result_parsing_func,
+        generation_configs=configs,
+        check_parsed_response_not_none=check_parsed_response_not_none,
+        system_prompt=system_prompt,
+    )
 
 
 def call_gemini_with_text_prompt(

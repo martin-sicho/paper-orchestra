@@ -50,9 +50,27 @@ def main():
         help="Filename of the experimental log within raw_materials. Default: experimental_log.md",
     )
     parser.add_argument(
-        "--writer_model_name",
+        "--research_model_name",
         default="gemini-3.1-pro-preview",
-        help="LLM for writer and literature agents.",
+        help=(
+            "LLM for the outline agent and the literature agent (hundreds of small "
+            "search and relevance calls, so model speed dominates here)."
+        ),
+    )
+    parser.add_argument(
+        # Deprecated alias kept so existing scripts keep working.
+        "--writer_model_name",
+        dest="research_model_name",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--drafting_model_name",
+        default="",
+        help=(
+            "LLM for the section-writing agent, which drafts the manuscript prose "
+            "(a few large calls, so model quality dominates here). "
+            "Defaults to --research_model_name."
+        ),
     )
     parser.add_argument(
         "--reflection_model_name",
@@ -147,7 +165,8 @@ def main():
             latex_template_dir=args.latex_template_dir,
             idea_filename=args.idea_filename,
             experimental_log_filename=args.experimental_log_filename,
-            writer_model_name=args.writer_model_name,
+            research_model_name=args.research_model_name,
+            drafting_model_name=args.drafting_model_name,
             reflection_model_name=args.reflection_model_name,
             plotting_model_name=args.plotting_model_name,
             image_model_name=args.image_model_name,
@@ -166,7 +185,8 @@ def main():
             latex_template_dir=args.latex_template_dir,
             idea_filename=args.idea_filename,
             experimental_log_filename=args.experimental_log_filename,
-            writer_model_name=args.writer_model_name,
+            research_model_name=args.research_model_name,
+            drafting_model_name=args.drafting_model_name,
             reflection_model_name=args.reflection_model_name,
             research_cutoff=args.research_cutoff,
         )

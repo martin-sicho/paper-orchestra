@@ -73,7 +73,8 @@ python paper_writing_cli.py \
 *   `--latex_template_dir`: (Required) Directory containing the LaTeX template (e.g., `templates/cvpr2025`).
 *   `--output_dir`: Directory to output the generated paper. If not specified, an automatic folder with a timestamp is created.
 *   `--use_plotting`: Enable the plotting agent workflow to generate figures from code (Default: `False`).
-*   `--writer_model_name`: LLM for writer and literature agents.
+*   `--research_model_name`: LLM for the outline agent and the literature agent. These make hundreds of small search and relevance calls, so model *speed* dominates the runtime here. (The old name `--writer_model_name` still works.)
+*   `--drafting_model_name`: LLM for the section-writing agent, which drafts the manuscript prose in a few large calls, so model *quality* dominates here. Defaults to `--research_model_name`.
 *   `--reflection_model_name`: LLM for reflection agents.
 
 ### Interactive Demo

@@ -26,7 +26,36 @@ from methods.prompts.literature_review_agent import (
     literature_review_agent_writter_prompt,
 )
 from utils.gemini_utils import call_gemini_with_contents, parse_gemini_latex_results
-from utils.scholar_utils import s2_title_search
+from utils.scholar_utils import (
+    s2_title_search,
+    literature_search,
+    is_topically_relevant,
+    content_terms,
+    doi_from_record,
+)
+
+
+def _bib_escape(value: str) -> str:
+    """Make API metadata safe to drop into a BibTeX field.
+
+    Journal names and titles arrive as plain text from Europe PMC and Semantic
+    Scholar, so an ampersand in "Cell host & microbe" reaches LaTeX as an
+    alignment tab and a percent sign comments out the rest of the line. Both
+    are fatal in the bibliography and point nowhere near the real cause.
+    """
+    if not value:
+        return value
+    out = []
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            out.append(value[i : i + 2])
+            i += 2
+            continue
+        out.append("\\" + ch if ch in "&%#_" else ch)
+        i += 1
+    return "".join(out)
 
 
 class CandidatePaper(BaseModel):
@@ -54,6 +83,7 @@ class PaperData(BaseModel):
     volume: Optional[str] = None
     pages: Optional[str] = None
     publication_date: Optional[str] = None
+    doi: Optional[str] = None
 
 
 class WriterOutput(BaseModel):
@@ -84,7 +114,8 @@ class HybridLiteratureAgent:
             "conference_guidelines.md": conference_guidelines_path,
         }
         self.context_files = self._load_context_files()
-        self.google_search_tool = types.Tool(google_search=types.GoogleSearch())
+        # Paper discovery now queries Europe PMC / Semantic Scholar directly
+        # (see _discover_candidates), so no model-side search tool is needed.
 
         self.registry_lock = threading.Lock()
         self.print_lock = threading.Lock()
@@ -202,10 +233,14 @@ class HybridLiteratureAgent:
         import time
 
         for item in all_candidates_with_tasks:
-            # wait 1s per query to avoid SS rate limits!
-            time.sleep(1.0)
+            cand = item["cand"]
+            # The pause exists to respect external API rate limits, so it is
+            # only needed when this candidate will actually trigger a lookup.
+            needs_lookup = not (isinstance(cand, dict) and cand.get("metadata"))
+            if needs_lookup:
+                time.sleep(1.0)
             self._enrich_and_register_paper(
-                item["cand"], item["task"], registry, cutoff_date
+                cand, item["task"], registry, cutoff_date
             )
 
     def _collect_search_tasks(self, outline: Dict) -> List[Dict]:
@@ -335,7 +370,11 @@ class HybridLiteratureAgent:
                 return
 
         try:
-            s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
+            # Search results already carry full metadata; only titles recalled
+            # by the model still need to be looked up and verified.
+            s2_data = cand.get("metadata") if isinstance(cand, dict) else None
+            if not s2_data:
+                s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
 
             if s2_data:
                 if not self._is_paper_allowed(s2_data, cutoff_date):
@@ -369,6 +408,7 @@ class HybridLiteratureAgent:
                     volume=j_info.get("volume"),
                     pages=j_info.get("pages"),
                     publication_date=s2_data.get("publicationDate"),
+                    doi=doi_from_record(s2_data),
                 )
 
                 final_norm_title = self._normalize_title(full_obj.title)
@@ -423,12 +463,156 @@ class HybridLiteratureAgent:
 
         return True
 
+    def _generate_search_queries(self, task, core_problem, cutoff_date) -> List[str]:
+        """Turns a search task into literal queries for a bibliographic API.
+
+        The task's own focus is always used. For open-ended exploration the
+        model is additionally asked for a couple of phrasings, since one wording
+        rarely covers a topic; it writes queries rather than recalling papers.
+        """
+        focus = task.get("focus") or ""
+        # A focus written as an instruction ("Find highly cited papers that
+        # establish...") is useless as a database query: the terms are ANDed,
+        # so the full sentence matches nothing and trimming it leaves the
+        # generic opening words. Only an already keyword-like focus is used
+        # directly; anything longer is left to the model to condense.
+        queries = [focus] if 0 < len(content_terms(focus, limit=12)) <= 8 else []
+
+        if task.get("search_type") == "targeted":
+            return queries or ([focus] if focus else [])
+
+        prompt = f"""
+        Write 3 short keyword queries for searching a scientific literature
+        database (Europe PMC / Semantic Scholar) on the topic below.
+
+        SEARCH TASK: {task['focus']}
+        CONTEXT FOR TASK: {task['context']}
+        BROADER PROJECT PROBLEM: {core_problem}
+
+        RULES:
+        - Each query is 3-8 keywords. No boolean operators, no quotes, no field prefixes.
+        - Use the terminology that would appear in a paper's title or abstract.
+        - Cover different phrasings or sub-aspects of the topic; do not repeat one wording.
+        - Do NOT name specific papers, authors or years.
+
+        Return JSON only: {{"queries": ["...", "...", "..."]}}
+        """
+        try:
+            response_dict = call_gemini_with_contents(
+                model_name=self.model_name,
+                contents=[prompt],
+                generation_configs={"temperature": 0.3},
+                check_parsed_response_not_none=False,
+            )
+            parsed = response_dict.get("parsed_response") or {}
+            for q in parsed.get("queries", [])[:3]:
+                if isinstance(q, str) and 3 < len(q) < 200:
+                    queries.append(q.strip())
+        except Exception as e:
+            self._safe_print(f"      ⚠️ Query generation failed: {e}")
+
+        seen, unique = set(), []
+        for q in queries:
+            key = q.lower().strip()
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(q)
+        return unique
+
     def _discover_candidates(self, task, outline, cutoff_date) -> List[CandidatePaper]:
+        """Finds real candidate papers for a search task.
+
+        Queries Europe PMC and Semantic Scholar directly. The model's built-in
+        Google Search is unavailable through an OpenAI-compatible endpoint, and
+        asking the model to recall titles instead yields mostly papers that do
+        not exist, which the downstream verification step then discards.
+        """
         intro_plan = outline.get("intro_related_work_plan", {}).get(
             "introduction_strategy", {}
         )
         core_problem = intro_plan.get("problem_gap_hypothesis", "N/A")
 
+        is_targeted = task.get("search_type") == "targeted"
+        per_query = 3 if is_targeted else 12
+
+        candidates, seen_titles = [], set()
+        for query in self._generate_search_queries(task, core_problem, cutoff_date):
+            try:
+                hits = literature_search(
+                    query, limit=per_query, cutoff_date=cutoff_date
+                )
+            except Exception as e:
+                self._safe_print(f"      ⚠️ Search failed for '{query}': {e}")
+                continue
+
+            for hit in hits:
+                norm = self._normalize_title(hit["title"])
+                if norm in seen_titles:
+                    continue
+                seen_titles.add(norm)
+
+                # Database hits are screened too, not just model recall. The
+                # backend ANDs the query's words, so every hit repeats them;
+                # what it cannot judge is whether the paper is about the
+                # subject or merely shares a technique. Requiring a subject
+                # word keeps "deep learning antibiotic discovery" and drops
+                # "random forest classification of neuroimaging data".
+                if not is_topically_relevant(
+                    hit["title"], query, require_subject=True
+                ):
+                    self._safe_print(
+                        f"      ✗ Off-topic, discarded: {hit['title'][:70]}"
+                    )
+                    continue
+                candidates.append(
+                    {
+                        "title": hit["title"],
+                        "year": hit.get("year"),
+                        "reason": f"Retrieved from {hit.get('source', 'literature search')} "
+                        f"for: {query}",
+                        # Carried through so registration can skip a second
+                        # per-candidate lookup when the search already
+                        # returned complete metadata.
+                        "metadata": hit.get("metadata"),
+                    }
+                )
+
+            if is_targeted and candidates:
+                break
+
+        if candidates:
+            return candidates[:1] if is_targeted else candidates[:15]
+
+        self._safe_print(
+            f"      ↪ No database hits for '{task['focus']}'; falling back to model recall."
+        )
+        recalled = self._discover_candidates_from_model(
+            task, core_problem, cutoff_date
+        )
+
+        # Papers recalled from memory are screened on topic before use. The
+        # later verification step only confirms that a paper exists, not that it
+        # belongs in this review, and an unscreened recall fills the
+        # bibliography with real but unrelated biomedical literature.
+        kept = []
+        for cand in recalled:
+            title = getattr(cand, "title", None) or (
+                cand.get("title") if isinstance(cand, dict) else None
+            )
+            if title and is_topically_relevant(title, task["focus"]):
+                kept.append(cand)
+            elif title:
+                self._safe_print(f"      ✗ Off-topic, discarded: {title[:70]}")
+        return kept
+
+    def _discover_candidates_from_model(
+        self, task, core_problem, cutoff_date
+    ) -> List[CandidatePaper]:
+        """Last-resort discovery from the model's own memory.
+
+        Only reached when the literature APIs return nothing. Anything invented
+        here is still removed later by the title-verification step.
+        """
         if task.get("search_type") == "targeted":
             prompt = f"""
             Identify the SPECIFIC academic paper described by this hint: "{task['focus']}".
@@ -437,9 +621,10 @@ class HybridLiteratureAgent:
             CUTOFF DATE: Published BEFORE {cutoff_date}
             
             INSTRUCTIONS:
-            1. Use Google Search to find the EXACT title and year of this paper.
+            1. Recall the EXACT title and year of this paper.
             2. If the hint refers to a dataset, model architecture, or baseline (e.g., "research paper introducing..."), you MUST find the primary, original paper that introduced it.
             3. Return EXACTLY 1 candidate paper that matches best.
+            4. Only return a paper you are confident actually exists. Return an empty list rather than guessing.
 
             YOU MUST return the results in json format (```json content```) following this schema:
             {DiscoveryResult.model_json_schema()}
@@ -454,18 +639,18 @@ class HybridLiteratureAgent:
             CUTOFF DATE: Published BEFORE {cutoff_date}
             
             INSTRUCTIONS:
-            1. Use Google Search to find REAL papers (ArXiv, CVPR, NeurIPS, ICML, ICLR, etc.).
-            2. Only return papers published in top-tier conferences or journals, or highly-cited works, or the exact state-of-the-art relevant to the task.
+            1. Recall REAL, published papers only.
+            2. Only return papers published in top-tier journals or conferences, or highly-cited works, or the exact state-of-the-art relevant to the task.
+            3. Only return papers you are confident actually exist. Return fewer papers rather than guessing.
 
             YOU MUST return the results in json format (```json content```) following this schema:
             {DiscoveryResult.model_json_schema()}
             """
 
         response_dict = call_gemini_with_contents(
-            model_name="gemini-3-flash-preview",
+            model_name=self.model_name,
             contents=[prompt],
             generation_configs={
-                "tools": [self.google_search_tool],
                 "temperature": 0.1 if task.get("search_type") == "targeted" else 0.4,
             },
         )
@@ -553,16 +738,23 @@ class HybridLiteratureAgent:
             author_str = " and ".join(p.authors) if p.authors else "Unknown"
             entry_type = "article" if p.journal else "inproceedings"
 
-            entry = f"@{entry_type}{{{p.citation_key},\n  title={{{p.title}}},\n  author={{{author_str}}},\n"
+            safe_title = _bib_escape(p.title)
+            safe_author = _bib_escape(author_str)
+
+            entry = f"@{entry_type}{{{p.citation_key},\n  title={{{safe_title}}},\n  author={{{safe_author}}},\n"
             if p.journal:
-                entry += f"  journal={{{p.journal}}},\n"
+                entry += f"  journal={{{_bib_escape(p.journal)}}},\n"
             else:
-                entry += f"  booktitle={{{p.venue}}},\n"
+                entry += f"  booktitle={{{_bib_escape(p.venue)}}},\n"
             entry += f"  year={{{p.year}}}"
             if p.volume:
                 entry += f",\n  volume={{{p.volume}}}"
             if p.pages:
                 entry += f",\n  pages={{{p.pages}}}"
+            if p.doi:
+                # achemso prints this only under the package's doi option; a
+                # DOI in the .bib is harmless when that option is off.
+                entry += f",\n  doi={{{_bib_escape(p.doi)}}}"
             entry += "\n}"
             entries.append(entry)
         return "\n\n".join(entries)
@@ -581,7 +773,30 @@ class HybridLiteratureAgent:
             if p.abstract
         }
 
+    def _restore_preamble(self, latex: str) -> str:
+        """Put the template's own preamble back, verbatim.
+
+        The writer model is handed the whole template and returns the whole
+        file, so the preamble survives only by being retyped correctly each
+        run. It has no reason to change, and everything in it is load-bearing:
+        drop one \\DeclareUnicodeCharacter line and the next micro sign in a
+        caption kills the compile. Body from the model, preamble from disk.
+        """
+        source = self.context_files.get("template.tex", "")
+        marker = "\\begin{document}"
+        if not latex or marker not in source or marker not in latex:
+            return latex
+        pristine = source[: source.index(marker)]
+        returned = latex[: latex.index(marker)]
+        if returned.strip() != pristine.strip():
+            print(
+                " >> Note: writer model altered the preamble; restoring the "
+                "template's own."
+            )
+        return pristine + latex[latex.index(marker) :]
+
     def _save_outputs(self, latex, bibtex, citation_map, outline, outline_path):
+        latex = self._restore_preamble(latex)
         with open(
             f"{self.output_dir}/updated_template.tex", "w", encoding="utf-8"
         ) as f:

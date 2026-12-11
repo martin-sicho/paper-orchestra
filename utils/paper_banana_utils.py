@@ -17,6 +17,13 @@ import io
 import re
 import os
 import json
+import shutil
+import subprocess
+import tempfile
+import threading
+import xml.etree.ElementTree as ET
+import cv2  # type: ignore
+import numpy as np
 import matplotlib.pyplot as plt
 import json_repair
 from typing import Dict, Any, List, Tuple
@@ -25,7 +32,6 @@ from google.genai import types
 from utils.gemini_utils import (
     call_gemini_with_text_prompt,
     call_gemini_with_contents,
-    generate_image_with_gemini,
 )
 
 cur_dir = os.path.dirname(os.path.realpath(__file__))
@@ -194,7 +200,16 @@ Output ONLY the final polished Detailed Description. Do not include any conversa
 """
 
 # --- VISUALIZER ---
-DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Generate high-quality scientific diagrams based on user requests."""
+DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. You draw high-quality scientific diagrams as draw.io (diagrams.net) files.
+
+Output rules:
+- Return ONE complete, uncompressed draw.io file inside a single ```xml code block, and nothing else.
+- The file must have this structure: <mxfile><diagram name="Page-1"><mxGraphModel ...><root><mxCell id="0"/><mxCell id="1" parent="0"/> ... </root></mxGraphModel></diagram></mxfile>
+- Every mxCell needs a unique id. Vertices use vertex="1" parent="1" and an <mxGeometry x=".." y=".." width=".." height=".." as="geometry"/>. Edges use edge="1" parent="1" with source/target ids and <mxGeometry relative="1" as="geometry"/>.
+- Use only standard draw.io styles (rounded=1, whiteSpace=wrap, html=1, fillColor, strokeColor, fontColor, fontSize, dashed, shape=cylinder3, swimlane, edgeStyle=orthogonalEdgeStyle, endArrow=block, ...). No external images or custom stencils.
+- Escape XML special characters in labels (&amp; &lt; &gt; &quot;). For line breaks in labels use &lt;br&gt; with html=1.
+- Lay elements out on a grid without overlaps, keep text legible (fontSize 12 or larger), and leave consistent spacing.
+- Do not add a figure title or caption inside the diagram."""
 PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert statistical plot illustrator. Write code to generate high-quality statistical plots based on user requests."""
 
 # --- CRITIC ---
@@ -289,6 +304,76 @@ Provide your response strictly in the following JSON format.
 # ==========================================
 
 
+
+# ==========================================
+# SAVEFIG CONTAINMENT
+# ==========================================
+
+# Model-written plotting code routinely ends with plt.savefig("mic_ladder.png").
+# The pipeline never reads those files -- it captures the figure from an
+# in-memory buffer -- but exec() runs in whatever directory the pipeline was
+# launched from, so every plot attempt, including the ones the critic rejects,
+# dropped a file into the repository root. One run left 30-odd stray PNGs and
+# PDFs there, several of them superseded revisions of the same figure.
+#
+# os.chdir is not an option: plotting runs in a ThreadPoolExecutor and the
+# working directory is process-global, so one worker would move the ground
+# under the other four. Instead savefig itself is wrapped, once, and any
+# path-like target is rewritten into a per-thread scratch directory that is
+# deleted when the worker finishes. Writing to a file object (our own BytesIO
+# capture) is passed through untouched.
+
+# pyplot keeps its figures in process-global state, so two workers rendering
+# at once share one "current figure": plt.close("all") destroys the other
+# thread's work and plt.savefig(buf) can capture it. Measured with five
+# workers, five distinct plots came back as three -- two pairs byte-identical.
+# Rendering is fast and CPU-bound next to the model calls around it, so the
+# whole exec-and-capture is serialised; the LLM calls stay parallel.
+_PLOT_EXEC_LOCK = threading.Lock()
+
+_SAVEFIG_SINK = threading.local()
+_savefig_patch_lock = threading.Lock()
+_savefig_patched = False
+
+
+def _sink_path(target) -> str:
+    """Rewrite a savefig target into this thread's scratch directory."""
+    sink = getattr(_SAVEFIG_SINK, "directory", None)
+    name = os.path.basename(os.fspath(target)) or "figure.png"
+    return os.path.join(sink, name)
+
+
+def _install_savefig_redirect() -> None:
+    """Wrap pyplot.savefig and Figure.savefig, once per process."""
+    global _savefig_patched
+    with _savefig_patch_lock:
+        if _savefig_patched:
+            return
+
+        import matplotlib.figure
+
+        pyplot_savefig = plt.savefig
+        figure_savefig = matplotlib.figure.Figure.savefig
+
+        def guarded_pyplot_savefig(fname, *args, **kwargs):
+            if getattr(_SAVEFIG_SINK, "directory", None) and isinstance(
+                fname, (str, os.PathLike)
+            ):
+                fname = _sink_path(fname)
+            return pyplot_savefig(fname, *args, **kwargs)
+
+        def guarded_figure_savefig(self, fname, *args, **kwargs):
+            if getattr(_SAVEFIG_SINK, "directory", None) and isinstance(
+                fname, (str, os.PathLike)
+            ):
+                fname = _sink_path(fname)
+            return figure_savefig(self, fname, *args, **kwargs)
+
+        plt.savefig = guarded_pyplot_savefig
+        matplotlib.figure.Figure.savefig = guarded_figure_savefig
+        _savefig_patched = True
+
+
 def execute_plot_code_worker(code_text: str) -> str:
     """
     Independent plot code execution worker:
@@ -299,27 +384,191 @@ def execute_plot_code_worker(code_text: str) -> str:
     match = re.search(r"```python(.*?)```", code_text, re.DOTALL)
     code_clean = match.group(1).strip() if match else code_text.strip()
 
-    plt.switch_backend("Agg")
-    plt.close("all")
-    plt.rcdefaults()
+    _install_savefig_redirect()
+
+    # Everything that touches pyplot's global state, the reset included, has to
+    # happen under the lock: a thread calling plt.close("all") on its way in
+    # would otherwise destroy the figures of the thread already rendering.
+    with _PLOT_EXEC_LOCK, tempfile.TemporaryDirectory(prefix="plot_sink_") as sink:
+        plt.switch_backend("Agg")
+        plt.close("all")
+        plt.rcdefaults()
+        _SAVEFIG_SINK.directory = sink
+        try:
+            exec_globals = {}
+            exec(code_clean, exec_globals)
+            if plt.get_fignums():
+                buf = io.BytesIO()
+                plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=300)
+                plt.close("all")
+
+                buf.seek(0)
+                img_bytes = buf.read()
+                return base64.b64encode(img_bytes).decode("utf-8")
+            else:
+                return None
+
+        except Exception as e:
+            print(f"Error executing plot code: {e}")
+            return None
+        finally:
+            _SAVEFIG_SINK.directory = None
+
+
+_DRAWIO_RENDER_LOCK = threading.Lock()
+
+
+def extract_drawio_xml(response_text: str) -> str:
+    """Extracts draw.io XML from an LLM response and checks that it parses.
+
+    A bare <mxGraphModel> is wrapped in an <mxfile>. Raises ValueError if the
+    response holds no valid draw.io document.
+    """
+    match = re.search(r"```(?:xml|drawio)?\s*(.*?)```", response_text, re.DOTALL)
+    xml_text = match.group(1).strip() if match else response_text.strip()
+    start = xml_text.find("<mxfile")
+    if start == -1:
+        start = xml_text.find("<mxGraphModel")
+    if start == -1:
+        raise ValueError("No <mxfile> or <mxGraphModel> element found.")
+    xml_text = xml_text[start:]
+    end_tag = "</mxfile>" if xml_text.startswith("<mxfile") else "</mxGraphModel>"
+    end = xml_text.rfind(end_tag)
+    if end == -1:
+        raise ValueError(f"Missing closing {end_tag}.")
+    xml_text = xml_text[: end + len(end_tag)]
 
     try:
-        exec_globals = {}
-        exec(code_clean, exec_globals)
-        if plt.get_fignums():
-            buf = io.BytesIO()
-            plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=300)
-            plt.close("all")
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise ValueError(f"Invalid XML: {e}") from e
+    if root.tag == "mxGraphModel":
+        xml_text = f'<mxfile><diagram name="Page-1">{xml_text}</diagram></mxfile>'
+        root = ET.fromstring(xml_text)
+    if root.find(".//mxGraphModel") is None:
+        raise ValueError("The <mxfile> holds no uncompressed <mxGraphModel>.")
+    if len(root.findall(".//mxCell")) <= 2:
+        raise ValueError("The diagram has no shapes.")
+    return xml_text
 
-            buf.seek(0)
-            img_bytes = buf.read()
-            return base64.b64encode(img_bytes).decode("utf-8")
-        else:
-            return None
 
-    except Exception as e:
-        print(f"Error executing plot code: {e}")
-        return None
+def _drawio_command() -> List[str]:
+    executable = os.environ.get("DRAWIO_PATH", "drawio")
+    if shutil.which(executable) is None and not os.path.exists(executable):
+        raise RuntimeError(
+            f"draw.io CLI '{executable}' not found. Install draw.io desktop "
+            "(e.g. 'sudo pacman -S drawio-desktop') or set DRAWIO_PATH in .env."
+        )
+    command = [executable]
+    has_display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    if not has_display and shutil.which("xvfb-run"):
+        command = ["xvfb-run", "-a"] + command
+    return command
+
+
+def render_drawio_to_base64_jpeg(drawio_xml: str, scale: float = 2.0) -> str:
+    """Renders draw.io XML with the draw.io desktop CLI; returns a base64 JPEG."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        src_path = os.path.join(tmp_dir, "figure.drawio")
+        png_path = os.path.join(tmp_dir, "figure.png")
+        with open(src_path, "w", encoding="utf-8") as fh:
+            fh.write(drawio_xml)
+
+        command = _drawio_command() + [
+            "--export",
+            "--format", "png",
+            "--scale", str(scale),
+            "--border", "20",
+            "--output", png_path,
+            src_path,
+            "--no-sandbox",
+            "--disable-gpu",
+        ]
+        # draw.io desktop is an Electron app that does not like running
+        # several exports at once, so renders are serialized.
+        with _DRAWIO_RENDER_LOCK:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=180
+            )
+        if not os.path.exists(png_path):
+            raise RuntimeError(
+                f"draw.io export failed (exit {result.returncode}): "
+                f"{(result.stderr or result.stdout).strip()[-1000:]}"
+            )
+
+        img = cv2.imread(png_path, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            raise RuntimeError("draw.io produced an unreadable PNG.")
+        if img.ndim == 3 and img.shape[2] == 4:
+            # Flatten transparency onto white before converting to JPEG.
+            alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = img[:, :, :3].astype(np.float32)
+            img = (rgb * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
+        ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise RuntimeError("Could not encode the rendered diagram as JPEG.")
+        return base64.b64encode(jpeg.tobytes()).decode("utf-8")
+
+
+def _aspect_ratio_canvas(aspect_ratio: str, long_side: int = 1600) -> Tuple[int, int]:
+    try:
+        w, h = (float(x) for x in aspect_ratio.split(":"))
+    except ValueError:
+        w, h = 16.0, 9.0
+    if w >= h:
+        return long_side, int(round(long_side * h / w))
+    return int(round(long_side * w / h)), long_side
+
+
+def generate_drawio_diagram(
+    figure_description: str,
+    model_name: str,
+    aspect_ratio: str = "16:9",
+    max_attempts: int = 3,
+) -> Tuple[str, str]:
+    """Asks the LLM for a draw.io diagram and renders it.
+
+    Returns (base64 JPEG, draw.io XML), or (None, None) if every attempt fails.
+    Parsing and rendering errors are fed back to the model on the next attempt.
+    """
+    width, height = _aspect_ratio_canvas(aspect_ratio)
+    base_prompt = (
+        "Draw the following scientific diagram as a draw.io file.\n"
+        f"Target aspect ratio: {aspect_ratio}. Keep every element within a "
+        f"canvas of about {width}x{height} px (x from 0 to {width}, y from 0 to {height}).\n\n"
+        f"Detailed description:\n{figure_description}\n\n"
+        "Return only the draw.io XML in a ```xml code block."
+    )
+    feedback = ""
+    for attempt in range(max_attempts):
+        prompt = base_prompt + feedback
+        try:
+            response_dict = call_gemini_with_contents(
+                contents=[types.Part.from_text(text=prompt)],
+                model_name=model_name,
+                generation_configs={
+                    "system_instruction": DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT
+                },
+                result_parsing_func=identity_parse,
+            )
+            raw = response_dict["parsed_response"] or ""
+            drawio_xml = extract_drawio_xml(raw)
+            base64_img = render_drawio_to_base64_jpeg(drawio_xml)
+            return base64_img, drawio_xml
+        except RuntimeError as e:
+            if "not found" in str(e):
+                raise
+            error = str(e)
+        except ValueError as e:
+            error = str(e)
+        print(
+            f"Warning: draw.io diagram attempt {attempt + 1}/{max_attempts} failed: {error}"
+        )
+        feedback = (
+            "\n\nYour previous answer could not be used. Error: "
+            f"{error}\nReturn a corrected, complete draw.io file."
+        )
+    return None, None
 
 
 def identity_parse(response: str):
@@ -647,11 +896,15 @@ def generate_figure_visuals(
     task_name: str,
     figure_description: str,
     model_name: str = "gemini-3.1-pro-preview",
-    image_model_name: str = "gemini-3-pro-image-preview",
+    image_model_name: str = None,
     aspect_ratio: str = "16:9",
-) -> str:
+) -> Tuple[str, str]:
     """
-    Generates the figure based on the task type.
+    Generates the figure as code and renders it.
+
+    Plots are drawn with matplotlib code and diagrams as draw.io files, both
+    written by model_name. Returns (base64 JPEG, source), where source is the
+    Python code or the draw.io XML. image_model_name is no longer used.
     """
     if task_name == "plot":
         prompt_text = f"Use python matplotlib to generate a statistical plot based on the following detailed description: {figure_description}\n Only provide the code without any explanations. Code:"
@@ -666,16 +919,12 @@ def generate_figure_visuals(
         )
         code_text = response_dict["parsed_response"]
         base64_img = execute_plot_code_worker(code_text)
-        return base64_img
+        match = re.search(r"```python(.*?)```", code_text or "", re.DOTALL)
+        code_clean = match.group(1).strip() if match else (code_text or "").strip()
+        return base64_img, code_clean
     else:
-        # Prompt for diagram image generation
-        prompt_text = f"Render an image based on the following detailed description: {figure_description}\n Note that do not include figure titles in the image. Diagram: "
-
-        return generate_image_with_gemini(
-            model_name=image_model_name,
-            prompt=prompt_text,
+        return generate_drawio_diagram(
+            figure_description=figure_description,
+            model_name=model_name,
             aspect_ratio=aspect_ratio,
-            generation_configs={
-                "system_instruction": DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT
-            },
         )

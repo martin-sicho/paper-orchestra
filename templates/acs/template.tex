@@ -1,0 +1,145 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% Template for submission to the American Chemical Society (ACS).
+%% Based on the ACS "template" model document by Joseph Wright
+%% (https://github.com/josephwright/acs-template), released under CC0.
+%%
+%% ACS does not typeset accepted manuscripts with LaTeX, so this
+%% template does not reproduce the appearance of a published paper.
+%%
+%% NOTE: classical BibTeX is used here (via the achemso package),
+%% not biblatex/biber.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\documentclass[letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+
+\usepackage{geometry}
+\geometry{margin = 1in}
+\usepackage{setspace}
+
+%% Reference support: classical BibTeX via achemso (loads natbib).
+%% Note: while the bibliography is still empty, achemso.bst writes mcite
+%% bookkeeping into the .bbl that logs a few harmless "undefined control
+%% sequence" messages. They disappear as soon as the paper cites anything.
+%% ACS house style omits article titles and DOIs; achemso defaults both to
+%% false. They are enabled here because this template is used for drafts that
+%% are read and checked rather than submitted, where being able to see what a
+%% reference actually is, and to follow it, matters more than house style.
+%% Remove these options to get a strictly ACS-conformant bibliography.
+\usepackage[articletitle=true,doi=true]{achemso}
+
+%% Graphics, floats, schemes and charts
+\usepackage{graphicx}
+\usepackage{float}
+\newfloat{scheme}{htbp}{los}
+\floatname{scheme}{Scheme}
+\newfloat{chart}{htbp}{loc}
+\floatname{chart}{Chart}
+
+%% Common support packages
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+%% Models write prose, not LaTeX: they emit real Unicode (micro, plus-minus,
+%% comparison and arrow signs) that pdflatex otherwise refuses, failing the
+%% whole compile over a single character. Map the ones that actually turn up
+%% in scientific text onto their LaTeX equivalents.
+\DeclareUnicodeCharacter{00A0}{~}
+\DeclareUnicodeCharacter{00B0}{\ensuremath{^\circ}}
+\DeclareUnicodeCharacter{00B1}{\ensuremath{\pm}}
+\DeclareUnicodeCharacter{00B5}{\ensuremath{\mu}}
+\DeclareUnicodeCharacter{00C5}{\AA}
+\DeclareUnicodeCharacter{00D7}{\ensuremath{\times}}
+\DeclareUnicodeCharacter{03B1}{\ensuremath{\alpha}}
+\DeclareUnicodeCharacter{03B2}{\ensuremath{\beta}}
+\DeclareUnicodeCharacter{03BC}{\ensuremath{\mu}}
+\DeclareUnicodeCharacter{2009}{\,}
+\DeclareUnicodeCharacter{2013}{--}
+\DeclareUnicodeCharacter{2014}{---}
+\DeclareUnicodeCharacter{2018}{`}
+\DeclareUnicodeCharacter{2019}{'}
+\DeclareUnicodeCharacter{201C}{``}
+\DeclareUnicodeCharacter{201D}{''}
+\DeclareUnicodeCharacter{2022}{\textbullet}
+\DeclareUnicodeCharacter{2026}{\ldots}
+\DeclareUnicodeCharacter{2032}{\ensuremath{'}}
+\DeclareUnicodeCharacter{2192}{\ensuremath{\rightarrow}}
+\DeclareUnicodeCharacter{2212}{\ensuremath{-}}
+\DeclareUnicodeCharacter{2248}{\ensuremath{\approx}}
+\DeclareUnicodeCharacter{2264}{\ensuremath{\leq}}
+\DeclareUnicodeCharacter{2265}{\ensuremath{\geq}}
+\DeclareUnicodeCharacter{226A}{\ensuremath{\ll}}
+\DeclareUnicodeCharacter{226B}{\ensuremath{\gg}}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{url}
+
+%% ACS journals normally use unnumbered sections
+\setcounter{secnumdepth}{-1}
+
+%% Author and title data
+\usepackage{authblk}
+\author[1]{Ambitious Research Scientist}
+\affil[1]{Department of Chemistry, Unknown University, Unknown Town}
+
+%%%%%%%%% TITLE - PLEASE UPDATE TITLE HERE
+\title{My Title}
+% Use \date for the email address(es) of the corresponding author(s)
+\date{*Email: corresponding.author@unknown.uu}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+%%%%%%%%% ABSTRACT %%%%%%%%%
+Abstract here.
+%%%%%%%%% ABSTRACT %%%%%%%%%
+\end{abstract}
+
+\section{Keywords}
+%%%%%%%%% KEYWORDS %%%%%%%%%
+Keywords here.
+%%%%%%%%% KEYWORDS %%%%%%%%%
+
+\section{Introduction}
+\label{sec:intro}
+%%%%%%%%% INTRODUCTION %%%%%%%%%
+Introduction here.
+%%%%%%%%% INTRODUCTION %%%%%%%%%
+
+\section{Related Work}
+\label{sec:related_work}
+%%%%%%%%% RELATED WORK %%%%%%%%%
+Related work here.
+%%%%%%%%% RELATED WORK %%%%%%%%%
+
+\section{Methods}
+\label{sec:method}
+%%%%%%%%% METHOD %%%%%%%%%
+Computational and experimental methods here.
+%%%%%%%%% METHOD %%%%%%%%%
+
+\section{Results and Discussion}
+\label{sec:results}
+%%%%%%%%% EXPERIMENTS %%%%%%%%%
+Results and discussion here.
+%%%%%%%%% EXPERIMENTS %%%%%%%%%
+
+\section{Conclusion}
+\label{sec:conclusion}
+%%%%%%%%% CONCLUSION %%%%%%%%%
+Conclusion here.
+%%%%%%%%% CONCLUSION %%%%%%%%%
+
+%%%%%%%%% REFERENCES %%%%%%%%%
+\bibliography{references}
+%%%%%%%%% REFERENCES %%%%%%%%%
+
+%%%%%%%%% Appendix %%%%%%%%%
+% If you want to add supporting information, uncomment the following lines:
+% \appendix
+% \section{Supporting Information}
+%%%%%%%%% Appendix %%%%%%%%%
+
+\end{document}

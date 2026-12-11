@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import re
 import traceback
 import json
 import shutil
@@ -38,6 +39,7 @@ class ContentRefinementAgent:
         experimental_log_path: str,
         citation_map_path: str,
         guidelines_path: str,
+        figures_info_path: str = "",
         model_name: str = "gemini-3.1-pro-preview",
         max_reflections: int = 3,
         work_dir: str = "./paper_workspace",
@@ -66,6 +68,7 @@ class ContentRefinementAgent:
         self.experimental_log_path = experimental_log_path
         self.guidelines_path = guidelines_path
         self.citation_map_path = citation_map_path
+        self.figures_info_path = figures_info_path
 
         self.worklogs = {}
         self.format_worklogs = {}
@@ -80,6 +83,46 @@ class ContentRefinementAgent:
         except FileNotFoundError:
             print(f" >> Warning: File not found at {path}")
             return ""
+
+
+
+    @staticmethod
+    def _figure_refs(tex: str):
+        """Every \\includegraphics target in a document, as a multiset."""
+        from collections import Counter
+
+        return Counter(
+            os.path.basename(ref.strip())
+            for ref in re.findall(
+                r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", tex
+            )
+            if ref.strip()
+        )
+
+    def _figure_inventory(self) -> str:
+        """The exact figure files that exist, for the refiner to stay inside.
+
+        Without this the refiner knows figures only as a layout concern, so
+        when it writes a section it invents a plausible filename -- a real run
+        produced \\includegraphics{pipeline_schematic.png}, a file that was
+        never generated, while nine real figures sat unused.
+        """
+        if not self.figures_info_path or not os.path.exists(self.figures_info_path):
+            return "No figure list available: do not add or rename any figure."
+        try:
+            with open(self.figures_info_path, "r", encoding="utf-8") as handle:
+                figures = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            return "No figure list available: do not add or rename any figure."
+        if not figures:
+            return "This paper has no figures. Do not add any \\includegraphics."
+        lines = [
+            "These are the ONLY figure files that exist. Any \\includegraphics",
+            "must name one of them, written as figures/<filename>:",
+        ]
+        for fig in figures:
+            lines.append(f"  - figures/{fig.get('name','')}: {fig.get('caption','')[:200]}")
+        return "\n".join(lines)
 
     def _get_peer_review(self, pdf_path: str, iteration_label: str) -> dict:
         """Helper to call the external reviewer."""
@@ -214,6 +257,7 @@ Respond in JSON format with the following structure:
             "guidelines": self._read_file(self.guidelines_path),
             "experimental_log": self._read_file(self.experimental_log_path),
             "citations": self._read_file(self.citation_map_path),
+            "figures": self._figure_inventory(),
         }
 
         # --- STEP 0: Initial Compilation & Baseline Review ---
@@ -274,13 +318,20 @@ REFLECTION ITERATION {i+1}.
 --- CITATION MAP (Reference Truth) ---
 {context_files['citations']}
 
+--- FIGURE INVENTORY (Filename Truth) ---
+{context_files['figures']}
+
 --- CURRENT LATEX SOURCE ---
 {self.current_tex}
 
 INSTRUCTION: 
 1. Your goal is to IMPROVE the reviewer score (Current: {self.current_score}).
 2. Address the 'Weaknesses' and 'Questions' in the Reviewer Feedback above.
-3. Output the JSON Worklog first, then the Full Revised LaTeX.
+3. FIGURES: every \\includegraphics must name a file from the FIGURE INVENTORY,
+   exactly as written there. Never invent, rename or guess a filename. If a
+   section would benefit from a figure that is not listed, write the text
+   without one.
+4. Output the JSON Worklog first, then the Full Revised LaTeX.
 """
 
             valid_pdf_for_context = final_valid_pdf_path
@@ -308,6 +359,24 @@ INSTRUCTION:
                 if not new_tex:
                     print(" >> Error: No LaTeX generated.")
                     break
+
+                # A revision may only keep or add figures, never lose one. The
+                # reviewer grades load_paper() text, which a vanished figure
+                # does not appear in, so a revision can drop one and still
+                # score higher -- the score gate alone cannot catch this.
+                before = self._figure_refs(self.current_tex)
+                after = self._figure_refs(new_tex)
+                lost = before - after
+                if lost:
+                    detail = ", ".join(
+                        f"{name} x{count}" if count > 1 else name
+                        for name, count in sorted(lost.items())
+                    )
+                    print(
+                        f" >> Rejected v{i+1}: it drops {sum(lost.values())} figure(s) "
+                        f"({detail}). Keeping the previous version."
+                    )
+                    continue
 
                 with open(
                     os.path.join(self.work_dir, f"{cur_filename}.tex"),

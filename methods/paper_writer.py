@@ -15,6 +15,7 @@
 import os
 import os.path as osp
 import shutil
+import time
 import traceback
 import json
 import tqdm
@@ -28,6 +29,7 @@ from methods.agents.content_refinement_agent import ContentRefinementAgent
 from utils.common_utils import (
     create_log_folder,
 )
+from utils.openai_utils import LLMEndpointUnavailable
 
 
 def write_single_paper(
@@ -35,10 +37,17 @@ def write_single_paper(
     latex_template_dir,
     idea_filename="idea_dense.md",
     experimental_log_filename="experimental_log.md",
-    writer_model_name: str = "gemini-3.1-pro-preview",
+    research_model_name: str = "gemini-3.1-pro-preview",
+    # Model for the section-writing agent alone. The research model also drives
+    # the literature agent, which makes hundreds of small search/relevance calls,
+    # so a slow but high-quality prose model there costs hours.
+    # Empty = use the research model.
+    drafting_model_name: str = "",
     reflection_model_name: str = "gemini-3.1-pro-preview",
     research_cutoff: str = "2024-11",
 ):
+    drafting_model_name = drafting_model_name or research_model_name
+
     latex_writeup_dir = osp.join(base_dir, "latex_writeup")
     pdf_file = osp.join(base_dir, "final_paper.pdf")
 
@@ -56,6 +65,7 @@ def write_single_paper(
     figures_dir = new_figure_dir
 
     max_n_tries = 3
+    retry_backoff_sec = 30
     cur_try = 0
     succeed = False
 
@@ -91,7 +101,7 @@ def write_single_paper(
             ###############################################################################################
             # Step 1: Call outline agent
             outline_agent = OutlineAgent(
-                model_name=writer_model_name, cutoff_date=research_cutoff
+                model_name=research_model_name, cutoff_date=research_cutoff
             )
             outline_file_path = osp.join(base_dir, "outline.json")
             outline_agent.run(
@@ -111,7 +121,7 @@ def write_single_paper(
                 latex_template_path=latex_template_path,
                 conference_guidelines_path=guidelines_path,
                 output_dir=literature_agent_output_dir,
-                model_name=writer_model_name,
+                model_name=research_model_name,
                 max_workers=3,
             )
             literature_agent.run(
@@ -144,7 +154,7 @@ def write_single_paper(
                 citation_map_path=citation_map_path,
                 figures_info_path=osp.join(figures_dir, "info.json"),
                 guidelines_path=guidelines_path,
-                model_name=writer_model_name,
+                model_name=drafting_model_name,
             )
             raw_draft_tex_path = osp.join(latex_writeup_dir, "raw_draft_paper.tex")
             section_writing_agent.run(output_path=raw_draft_tex_path)
@@ -168,6 +178,7 @@ def write_single_paper(
                 experimental_log_path=experimental_log_file_path,
                 citation_map_path=citation_map_path,
                 guidelines_path=guidelines_path,
+                figures_info_path=osp.join(figures_dir, "info.json"),
                 model_name=reflection_model_name,
                 max_reflections=3,
                 work_dir=content_refinement_workdir,
@@ -189,12 +200,23 @@ def write_single_paper(
             succeed = True
             return True
 
+        except LLMEndpointUnavailable as e:
+            # The endpoint is down or the key is refused. Restarting the whole
+            # pipeline would only repeat thousands of doomed calls.
+            print(f"[Try {cur_try+1}/{max_n_tries}] ABORTING: {e}")
+            print("The LLM endpoint is unusable; not retrying the writeup.")
+            return False
+
         except Exception:
             print(f"[Try {cur_try+1}/{max_n_tries}] EXCEPTION in perform_writeup:")
             print(traceback.format_exc())
             cur_try += 1
             if cur_try < max_n_tries:
-                print("Try again now...")
+                # Each try re-runs the entire pipeline. Going straight back in
+                # turns one outage into three full rounds of request traffic.
+                backoff = retry_backoff_sec * (2 ** (cur_try - 1))
+                print(f"Try again in {backoff} seconds...")
+                time.sleep(backoff)
 
     print(f"Writeup failed after {max_n_tries}! Stop here.")
     return False
@@ -206,7 +228,7 @@ def process_paper_task(
     latex_template_dir,
     idea_filename,
     experimental_log_filename,
-    writer_model_name,
+    research_model_name,
     research_cutoff,
 ):
     """
@@ -250,7 +272,7 @@ def process_paper_task(
                 latex_template_dir=latex_template_dir,
                 idea_filename=idea_filename,
                 experimental_log_filename=experimental_log_filename,
-                writer_model_name=writer_model_name,
+                research_model_name=research_model_name,
                 research_cutoff=research_cutoff,
             )
 
@@ -366,7 +388,7 @@ def run_batch_writeup(
     date_str: str = "",
     idea_filename: str = "idea_sparse.md",
     experimental_log_filename: str = "experimental_log.md",
-    writer_model_name: str = "gemini-3.1-pro-preview",
+    research_model_name: str = "gemini-3.1-pro-preview",
     research_cutoff: str = "2024-11",
     n_papers=-1,
     max_workers=4,
@@ -401,7 +423,7 @@ def run_batch_writeup(
                 latex_template_dir,
                 idea_filename,
                 experimental_log_filename,
-                writer_model_name,
+                research_model_name,
                 research_cutoff,
             ): paper["paper_id"]
             for paper in papers_to_process

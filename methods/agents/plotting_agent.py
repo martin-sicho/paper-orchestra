@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import os
 import json
 import base64
@@ -106,7 +107,7 @@ def process_single_figure(
     print(
         f"[{fig_plan.get('figure_id', 'Unknown')}] Generating initial visual with aspect ratio {aspect_ratio}..."
     )
-    base64_img = generate_figure_visuals(
+    base64_img, figure_source = generate_figure_visuals(
         task_name=task_name,
         figure_description=styled_figure_desc,
         model_name=model_name,
@@ -116,6 +117,7 @@ def process_single_figure(
 
     current_description = styled_figure_desc
     current_img = base64_img
+    current_source = figure_source
 
     # 5. Critic Iteration
     critic_history = []
@@ -142,7 +144,13 @@ def process_single_figure(
                 }
             )
 
-            if suggestions.strip() == "No changes needed.":
+            # Matching the sentence exactly meant the critic effectively never
+            # approved anything: across twelve observed rounds it signed off
+            # zero times, so every figure ran the full three rounds and was
+            # redrawn each time. Accept the verdict however it is punctuated,
+            # capitalised or emphasised.
+            verdict = re.sub(r"[^a-z ]+", " ", suggestions.strip().lower())
+            if " ".join(verdict.split()).startswith("no changes needed"):
                 print(
                     f"[{fig_plan.get('figure_id', 'Unknown')}] Critic round {round_idx + 1}: No changes needed. Finishing refinement."
                 )
@@ -152,7 +160,7 @@ def process_single_figure(
                 f"[{fig_plan.get('figure_id', 'Unknown')}] Critic round {round_idx + 1}: Changes needed. Re-generating based on suggestions..."
             )
             current_description = revised_desc
-            new_img = generate_figure_visuals(
+            new_img, new_source = generate_figure_visuals(
                 task_name=task_name,
                 figure_description=current_description,
                 model_name=model_name,
@@ -162,6 +170,7 @@ def process_single_figure(
 
             if new_img:
                 current_img = new_img
+                current_source = new_source
         except Exception as e:
             print(
                 f"[ERROR in {fig_plan.get('figure_id', 'Unknown')} Critic Round {round_idx + 1}]: {e}"
@@ -198,6 +207,7 @@ def process_single_figure(
         "aspect_ratio": aspect_ratio,
         "critic_history": critic_history,
         "base64_img": current_img,
+        "figure_source": current_source,
     }
 
 
@@ -264,6 +274,15 @@ class PlottingAgent:
                         res["image_path"] = f"figures/{fig_id_clean}.jpg"
                     except Exception as e:
                         print(f"Failed to save image {fig_id_clean}: {e}")
+
+                source = res.pop("figure_source", None)
+                if source:
+                    fig_id_clean = res["figure_id"].replace(" ", "_").lower()
+                    ext = "drawio" if res["task_name"] == "diagram" else "py"
+                    src_path = os.path.join(figures_dir, f"{fig_id_clean}.{ext}")
+                    with open(src_path, "w", encoding="utf-8") as fh:
+                        fh.write(source)
+                    res["source_path"] = f"figures/{fig_id_clean}.{ext}"
 
                 if "base64_img" in res:
                     del res["base64_img"]

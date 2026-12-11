@@ -166,8 +166,66 @@ def get_paper_references_from_pdf(
     return None
 
 
+def check_graphics_exist(cwd, texfile_name="template"):
+    """Reports \\includegraphics targets that are not on disk.
+
+    pdflatex only warns about a missing image and carries on, so a paper can
+    compile "successfully" with every one of its figures absent. That is how a
+    draft shipped referencing 'pipeline_schematic.png', a name the writing
+    model invented, while the nine real figures sat unused in figures/.
+
+    Returns (missing, found) as lists of the referenced paths.
+    """
+    import os, re
+
+    tex_path = os.path.join(cwd, f"{texfile_name}.tex")
+    try:
+        with open(tex_path, encoding="utf-8") as handle:
+            source = handle.read()
+    except OSError:
+        return [], []
+
+    # Strip comments so a commented-out figure is not reported.
+    source = re.sub(r"(?<!\\)%.*", "", source)
+
+    missing, found = [], []
+    for ref in re.findall(r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", source):
+        ref = ref.strip()
+        if not ref:
+            continue
+        # LaTeX supplies the extension when the reference omits one.
+        candidates = [ref] if os.path.splitext(ref)[1] else [
+            ref + ext for ext in (".pdf", ".png", ".jpg", ".jpeg", ".eps")
+        ]
+        if any(os.path.exists(os.path.join(cwd, c)) for c in candidates):
+            found.append(ref)
+        else:
+            missing.append(ref)
+    return missing, found
+
+
 def compile_latex(cwd, pdf_file, texfile_name="template", timeout=30):
     import os, shutil, subprocess, traceback, rich
+
+    missing, found = check_graphics_exist(cwd, texfile_name)
+    if missing:
+        available = []
+        figures_dir = os.path.join(cwd, "figures")
+        if os.path.isdir(figures_dir):
+            available = sorted(
+                f
+                for f in os.listdir(figures_dir)
+                if os.path.splitext(f)[1].lower()
+                in (".pdf", ".png", ".jpg", ".jpeg", ".eps")
+            )
+        print(
+            f" >> WARNING: {len(missing)} \\includegraphics target(s) do not exist "
+            f"and will be blank in the PDF: {', '.join(missing)}"
+        )
+        if available:
+            print(f" >> Figures actually available in figures/: {', '.join(available)}")
+    if found:
+        print(f" >> {len(found)} figure reference(s) resolved.")
 
     source_pdf = os.path.join(cwd, f"{texfile_name}.pdf")
     if os.path.exists(source_pdf):

@@ -345,7 +345,7 @@ def handle_live_execution(
                 run_directory,
                 "--latex_template_dir",
                 os.path.join(base_directory, "templates", selected_template),
-                "--writer_model_name",
+                "--research_model_name",
                 selected_model,
                 "--reflection_model_name",
                 selected_model,

@@ -13,10 +13,10 @@
     "qsar": ["quantitative", "structure", "activity", "relationship"]
   },
 
-  "_subject_aliases": "Query word -> other names a relevant title may use instead. Add one when relevant papers are dropped as off-topic.",
+  "_subject_aliases": "Query word -> other names a relevant title may use instead. Add one when relevant papers are dropped as off-topic. Keep them specific to the subject: an alias naming an assay rather than an organism ('susceptibility', 'microdilution') matches that assay in any field, and pulled antifungal method papers into an antibacterial search.",
   "subject_aliases": {
     "aureus": "staphylococcus staphylococcal mrsa usa300",
-    "inhibitory": "potency susceptibility antibacterial bactericidal microdilution",
+    "inhibitory": "antibacterial bactericidal bacteriostatic potency",
     "resistance": "resistant tolerance persister efflux",
     "membrane": "bilayer lipid liposome vesicle micelle"
   },

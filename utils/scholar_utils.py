@@ -14,12 +14,14 @@
 
 import warnings
 import html
+import json
 import os
 import re
 import requests
 import threading
 import time
-from typing import List, Dict, Union, Optional
+from dataclasses import dataclass, field
+from typing import List, Dict, FrozenSet, Tuple, Union, Optional
 from thefuzz import fuzz  # type: ignore
 import datetime
 
@@ -117,7 +119,7 @@ def _s2_get(path: str, params: Dict, timeout: int = 10, max_retries: int = 3):
         print(
             "      ℹ️ Semantic Scholar unavailable "
             f"({_S2_FAILURE_LIMIT} consecutive failures); "
-            "continuing with Europe PMC only. "
+            "continuing without it. "
             "Set SEMANTIC_SCHOLAR_API_KEY in .env to re-enable it."
         )
     return None
@@ -145,7 +147,7 @@ def _normalize_for_dedup(title: str) -> str:
 _STOPWORDS = frozenset(
     """
     a an and are as at be been being but by for from had has have how in into is it its
-    not of on or що that the their them then there these they this those to was were
+    not of on or that the their them then there these they this those to was were
     what when where which who why will with within
     find finds identify identifies search searching look locate seek paper papers work
     works study studies article articles publication publications literature review
@@ -188,30 +190,141 @@ def content_terms(text: str, limit: int = 12) -> List[str]:
 
 
 # Methodology vocabulary. These words describe how a study was done, not what
-# it was about, so sharing one with a query is no evidence of topical overlap:
-# "Random Forest Algorithm for Classification of Neuroimaging Data in
-# Alzheimer's Disease" matches a peptide-design query on "random forest
-# classification" alone. Subject words are what make a hit relevant.
+# it was about, so sharing one with a query is no evidence of topical overlap.
+# Only field-neutral research vocabulary is listed here. Which words count as
+# "method" depends on the field: in a biology paper "random forest" or
+# "transformer" is merely the tool, in a machine-learning paper it is the
+# subject itself. Field-specific method words therefore come from the
+# project's literature_search.json (see SearchConfig), never from this list.
 _METHOD_TERMS = frozenset(
     """
-    random forest forests tree trees svm vector vectors machine machines learning learn
-    deep neural network networks model models modelling algorithm algorithms
-    classifier classifiers classification classify regression predictor predictors
-    prediction predictions predict predicting training trained train dataset datasets
-    benchmark benchmarks accuracy performance evaluation evaluating framework frameworks
-    pipeline pipelines computational silico analysis analyses statistical statistics
-    feature features embedding embeddings transformer transformers supervised
-    unsupervised generative discriminative optimisation optimization comparison
-    comparing assessment approach approaches technique techniques tool tools
-    descriptor descriptors metric metrics score scores index indices
-    computational theoretical empirical quantitative qualitative
+    dataset datasets benchmark benchmarks accuracy performance evaluation evaluating
+    framework frameworks pipeline pipelines computational silico analysis analyses
+    statistical statistics optimisation optimization comparison comparing assessment
+    approach approaches technique techniques tool tools metric metrics score scores
+    index indices theoretical empirical quantitative qualitative
     """.split()
 )
 
+# Search backends, by the name used in literature_search.json.
+SEMANTIC_SCHOLAR = "semantic_scholar"
+EUROPE_PMC = "europe_pmc"
+KNOWN_SOURCES = (SEMANTIC_SCHOLAR, EUROPE_PMC)
 
-def subject_terms(text: str, limit: int = 25) -> List[str]:
+
+@dataclass(frozen=True)
+class SearchConfig:
+    """Per-project settings for literature search and topical screening.
+
+    The defaults are field-neutral: Semantic Scholar only, and no
+    abbreviations, aliases or extra method words. A project overrides them with
+    a literature_search.json file in its raw materials (see
+    load_search_config), so vocabulary tuned for one field never leaks into
+    papers from another.
+
+    sources: backends to query, in order. "europe_pmc" indexes PubMed/MEDLINE
+        and life-science preprints; it is the better source for biomedical
+        work and of little use for computer science.
+    abbreviations: abbreviation -> the words it stands for. An abbreviation
+        and its expansion share no letters, so without this a query saying
+        "AMP" can never match a title saying "antimicrobial peptides".
+    subject_aliases: query term -> concrete names a title may use instead.
+        Lexical screening cannot see that "gp41" is a "viral fusion" protein;
+        an alias lets such a paper survive screening.
+    method_terms: extra words that describe a technique rather than a subject
+        in this field, added to the field-neutral _METHOD_TERMS.
+    """
+
+    sources: Tuple[str, ...] = (SEMANTIC_SCHOLAR,)
+    abbreviations: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    subject_aliases: Dict[str, FrozenSet[str]] = field(default_factory=dict)
+    method_terms: FrozenSet[str] = _METHOD_TERMS
+
+    def uses(self, source: str) -> bool:
+        return source in self.sources
+
+
+DEFAULT_SEARCH_CONFIG = SearchConfig()
+
+SEARCH_CONFIG_FILENAME = "literature_search.json"
+
+
+def _word_list(value, key: str) -> List[str]:
+    """Accepts a list of words or one whitespace-separated string."""
+    if isinstance(value, str):
+        value = value.split()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"'{key}' must be a list of strings or a string of words.")
+    return [v.strip().lower() for v in value if v.strip()]
+
+
+def load_search_config(path: Optional[str]) -> SearchConfig:
+    """Reads a literature_search.json file; returns the defaults if absent.
+
+    Every key is optional:
+        {
+          "sources": ["europe_pmc", "semantic_scholar"],
+          "abbreviations": {"amp": ["antimicrobial", "peptide"]},
+          "subject_aliases": {"membrane": ["bilayer", "liposome"]},
+          "method_terms": ["machine", "learning", "classifier"]
+        }
+    Keys starting with "_" are ignored, so the file can carry comments.
+    """
+    if not path or not os.path.exists(path):
+        return DEFAULT_SEARCH_CONFIG
+
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object.")
+
+    known = {"sources", "abbreviations", "subject_aliases", "method_terms"}
+    unknown = [k for k in data if k not in known and not k.startswith("_")]
+    if unknown:
+        raise ValueError(
+            f"{path}: unknown key(s) {', '.join(unknown)}; "
+            f"expected {', '.join(sorted(known))}."
+        )
+
+    sources = tuple(_word_list(data.get("sources", [SEMANTIC_SCHOLAR]), "sources"))
+    bad = [s for s in sources if s not in KNOWN_SOURCES]
+    if bad or not sources:
+        raise ValueError(
+            f"{path}: 'sources' must name at least one of {', '.join(KNOWN_SOURCES)}"
+            + (f"; got {', '.join(bad)}." if bad else ".")
+        )
+
+    abbreviations = {
+        str(abbr).lower(): tuple(_word_list(words, f"abbreviations.{abbr}"))
+        for abbr, words in (data.get("abbreviations") or {}).items()
+    }
+    # Aliases are compared against stemmed title words, so they are stemmed
+    # too: an alias "virus" must match a title word "virus", stored as "viru".
+    subject_aliases = {
+        _stem(str(term).lower()): frozenset(
+            _stems(_word_list(words, f"subject_aliases.{term}"), {})
+        )
+        for term, words in (data.get("subject_aliases") or {}).items()
+    }
+    method_terms = _METHOD_TERMS | frozenset(
+        _word_list(data.get("method_terms", []), "method_terms")
+    )
+
+    return SearchConfig(
+        sources=sources,
+        abbreviations=abbreviations,
+        subject_aliases=subject_aliases,
+        method_terms=method_terms,
+    )
+
+
+def subject_terms(
+    text: str, limit: int = 25, config: SearchConfig = DEFAULT_SEARCH_CONFIG
+) -> List[str]:
     """Content terms with methodology vocabulary removed."""
-    return [t for t in content_terms(text, limit=limit) if t not in _METHOD_TERMS]
+    return [
+        t for t in content_terms(text, limit=limit) if t not in config.method_terms
+    ]
 
 
 def _stem(term: str) -> str:
@@ -231,28 +344,16 @@ def _stem(term: str) -> str:
     return term
 
 
-# An abbreviation and its expansion share no letters, so a query saying "AMP"
-# can never match a title saying "antimicrobial peptides". Both sides are
-# expanded, so either spelling matches the other.
-_ABBREVIATIONS = {
-    "amp": ("antimicrobial", "peptide"),
-    "amps": ("antimicrobial", "peptide"),
-    "mic": ("minimum", "inhibitory", "concentration"),
-    "mbc": ("minimum", "bactericidal", "concentration"),
-    "hiv": ("human", "immunodeficiency", "virus"),
-    "hsv": ("herpes", "simplex", "virus"),
-    "cpp": ("cell", "penetrating", "peptide"),
-}
-
 # Verb and noun forms of one root ("generative" / "generating" / "generation")
 # otherwise count as unrelated words.
 _SUFFIXES = ("ation", "ing", "ive", "ion", "ed")
 
 
-def _variants(term: str) -> set:
+def _variants(term: str, abbreviations: Dict[str, Tuple[str, ...]]) -> set:
     """Every spelling of a term that should count as the same word."""
     out = {_stem(term)}
-    out |= set(_ABBREVIATIONS.get(term, ()))
+    # Both sides are expanded, so either spelling matches the other.
+    out |= {_stem(w) for w in abbreviations.get(term, ())}
     for suffix in _SUFFIXES:
         if term.endswith(suffix) and len(term) - len(suffix) >= 5:
             out.add(term[: -len(suffix)])
@@ -260,64 +361,35 @@ def _variants(term: str) -> set:
     return out
 
 
-def _stems(terms) -> set:
+def _stems(terms, abbreviations: Dict[str, Tuple[str, ...]]) -> set:
     expanded = set()
     for t in terms:
-        expanded |= _variants(t)
+        expanded |= _variants(t, abbreviations)
     return expanded
 
 
-# Lexical screening cannot see that "gp41" and "viral fusion peptide" name the
-# same thing, so structural papers on a query's own subject get discarded: a
-# live run dropped "Core structure of gp41 from the HIV envelope glycoprotein"
-# and "Crystal structure of glycoprotein B from herpes simplex virus 1" from a
-# "viral fusion peptide membrane insertion mechanism" search, though both
-# describe scaffolds the work is built on. Each entry below expands one query
-# term to the concrete names a title is likely to use instead. Extend it when
-# screening is seen to drop a paper whose subject matter is plainly right.
-_SUBJECT_ALIASES = {
-    "viral": frozenset(
-        """gp41 gp120 gp160 env envelope hemagglutinin haemagglutinin spike
-        glycoprotein virus virion hiv siv sars cov influenza herpes hsv dengue
-        denv coronavirus ebola paramyxovirus virology""".split()
-    ),
-    "fusion": frozenset(
-        """gp41 gb hemagglutinin haemagglutinin spike fusogenic fusogen
-        six-helix hairpin ectodomain heptad fusion""".split()
-    ),
-    "membrane": frozenset(
-        """bilayer lipid liposome vesicle micelle endosomal endosome
-        translocation insertion permeabilization permeabilisation""".split()
-    ),
-    "peptide": frozenset(
-        """peptid polypeptide oligopeptide helix helical residue sequence
-        amphipathic""".split()
-    ),
-    "antimicrobial": frozenset(
-        """antibacterial bactericidal antibiotic microbicidal amp amps
-        bacteriolytic lytic""".split()
-    ),
-}
-
-
-def _expand_subject(terms: set) -> set:
+def _expand_subject(terms: set, config: SearchConfig) -> set:
     """Adds the concrete names a title may use for each query term."""
     expanded = set(terms)
     for term in terms:
-        expanded |= _SUBJECT_ALIASES.get(term, frozenset())
+        expanded |= config.subject_aliases.get(term, frozenset())
     return expanded
 
 
 def is_topically_relevant(
-    title: str, query: str, min_overlap: int = 1, require_subject: bool = False
+    title: str,
+    query: str,
+    min_overlap: int = 1,
+    require_subject: bool = False,
+    config: SearchConfig = DEFAULT_SEARCH_CONFIG,
 ) -> bool:
     """Checks that a candidate title shares subject vocabulary with the query.
 
     Used to screen papers recalled by the model, which are frequently real but
     from an unrelated field. One shared content word is enough: a title on the
-    right subject almost always repeats a term from the query, while the
-    unrelated clinical literature that recall drags in shares none. Demanding
-    two also rejects on-topic papers whose titles are short.
+    right subject almost always repeats a term from the query, while unrelated
+    literature that recall drags in shares none. Demanding two also rejects
+    on-topic papers whose titles are short.
 
     With require_subject, the overlap must include a word that names a subject
     rather than a method. Database hits need this: a keyword query is ANDed by
@@ -326,15 +398,16 @@ def is_topically_relevant(
     shares a technique. A query made purely of method words has no subject to
     match on, so the check falls back to plain content overlap.
     """
-    q_terms = _stems(content_terms(query, limit=25))
+    abbreviations = config.abbreviations
+    q_terms = _stems(content_terms(query, limit=25), abbreviations)
     if not q_terms:
         return True
-    t_terms = _stems(content_terms(title, limit=40))
+    t_terms = _stems(content_terms(title, limit=40), abbreviations)
 
     if require_subject:
-        q_subject = _stems(subject_terms(query, limit=25))
+        q_subject = _stems(subject_terms(query, limit=25, config=config), abbreviations)
         if q_subject:
-            return len(_expand_subject(q_subject) & t_terms) >= min_overlap
+            return len(_expand_subject(q_subject, config) & t_terms) >= min_overlap
 
     return len(q_terms & t_terms) >= min_overlap
 
@@ -343,16 +416,21 @@ def is_topically_relevant(
 
 
 def s2_title_search(
-    title_query: str, year_hint: int = None, cutoff_date: str = None
+    title_query: str,
+    year_hint: int = None,
+    cutoff_date: str = None,
+    config: SearchConfig = DEFAULT_SEARCH_CONFIG,
 ) -> Optional[Dict]:
     """Resolves a paper title to verified metadata.
 
-    Semantic Scholar is tried first, then Europe PMC. Without an API key S2
-    frequently answers 429, and a failure here silently discards a real paper,
-    so the Europe PMC fallback is what keeps the bibliography populated.
+    Semantic Scholar is always tried first: it is the general-purpose index.
+    When the project enables Europe PMC, it is the fallback. Without an API key
+    S2 frequently answers 429, and a failure here silently discards a real
+    paper, so for biomedical work the Europe PMC fallback is what keeps the
+    bibliography populated.
     """
     result = _s2_title_search(title_query, year_hint, cutoff_date)
-    if result:
+    if result or not config.uses(EUROPE_PMC):
         return result
     return europepmc_fetch(title_query, year_hint, cutoff_date)
 
@@ -466,7 +544,9 @@ def s2_keyword_search(
     return hits
 
 
-def build_europepmc_queries(query: str) -> List[str]:
+def build_europepmc_queries(
+    query: str, config: SearchConfig = DEFAULT_SEARCH_CONFIG
+) -> List[str]:
     """Builds Europe PMC queries from precise to permissive.
 
     Europe PMC ANDs every bare term, so one long query is all-or-nothing.
@@ -496,7 +576,7 @@ def build_europepmc_queries(query: str) -> List[str]:
     # A compound ranks below its own parts: pinning "membrane-disruption AND
     # membrane AND disruption" demands the hyphenated spelling that titles
     # rarely use, while the parts match either way.
-    subject = set(subject_terms(query, limit=len(terms)))
+    subject = set(subject_terms(query, limit=len(terms), config=config))
 
     def rank(term):
         return (term not in subject, "-" in term)
@@ -532,7 +612,7 @@ def build_europepmc_queries(query: str) -> List[str]:
     # above: a bare "peptide" would return the most-cited paper in the field
     # rather than anything on topic.
     for term in terms:
-        if len(term) >= 6 and term not in _METHOD_TERMS:
+        if len(term) >= 6 and term not in config.method_terms:
             candidate = f"TITLE_ABS:{term}"
             if candidate not in queries:
                 queries.append(candidate)
@@ -542,7 +622,10 @@ def build_europepmc_queries(query: str) -> List[str]:
 
 
 def europepmc_search(
-    query: str, limit: int = 15, cutoff_date: str = None
+    query: str,
+    limit: int = 15,
+    cutoff_date: str = None,
+    config: SearchConfig = DEFAULT_SEARCH_CONFIG,
 ) -> List[Dict]:
     """Searches Europe PMC by keyword. Returns [{title, year, source}].
 
@@ -593,7 +676,7 @@ def europepmc_search(
     # Tried from most precise to most permissive; the first tier that returns
     # anything wins, so a sharper query is always preferred to a broader one.
     results = []
-    for tier in build_europepmc_queries(query):
+    for tier in build_europepmc_queries(query, config):
         if results := _query(tier):
             break
 
@@ -639,17 +722,29 @@ def europepmc_search(
 
 
 def literature_search(
-    query: str, limit: int = 15, cutoff_date: str = None
+    query: str,
+    limit: int = 15,
+    cutoff_date: str = None,
+    config: SearchConfig = DEFAULT_SEARCH_CONFIG,
 ) -> List[Dict]:
-    """Queries Europe PMC and Semantic Scholar, merging deduplicated hits.
+    """Queries the project's search backends, merging deduplicated hits.
 
-    Results are ordered by citation count so that well-established work is
-    offered to the model first.
+    The backends are config.sources: Semantic Scholar by default, plus or
+    instead Europe PMC for biomedical work. Results are ordered by citation
+    count so that well-established work is offered to the model first.
     """
+    backends = {
+        SEMANTIC_SCHOLAR: lambda: s2_keyword_search(
+            query, limit=limit, cutoff_date=cutoff_date
+        ),
+        EUROPE_PMC: lambda: europepmc_search(
+            query, limit=limit, cutoff_date=cutoff_date, config=config
+        ),
+    }
     merged = {}
-    for fn in (europepmc_search, s2_keyword_search):
+    for source in config.sources:
         try:
-            for hit in fn(query, limit=limit, cutoff_date=cutoff_date):
+            for hit in backends[source]():
                 key = _normalize_for_dedup(hit["title"])
                 if not key:
                     continue
@@ -659,7 +754,7 @@ def literature_search(
                 ):
                     merged[key] = hit
         except Exception as e:
-            print(f"      ⚠️ Search backend {fn.__name__} failed: {e}")
+            print(f"      ⚠️ Search backend {source} failed: {e}")
 
     return sorted(
         merged.values(), key=lambda h: h.get("citation_count") or 0, reverse=True

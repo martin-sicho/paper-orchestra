@@ -56,39 +56,44 @@ The expected structure for a research article is:
 2. **Related Work** — prior approaches and how this work differs. (In some ACS journals
    this is folded into the Introduction; keep it as its own section here.)
 3. **Methods** — computational and experimental procedures, in enough detail to
-   reproduce. Include software, model versions, parameters, strains, cell lines,
-   concentrations, replicate counts and statistical tests.
+   reproduce. As applicable, give materials and their sources, synthesis and
+   characterization procedures, instruments and conditions, software and versions,
+   model parameters, sample sizes or replicate counts, and statistical tests.
 4. **Results and Discussion** — ACS convention is to combine these. Present each result
    and interpret it immediately. Use subsections per experiment type.
 5. **Conclusion** — what was shown, the limitations, and the outlook.
 
 ## Scientific Writing Requirements
-* **Quantitative claims only.** Every claim about activity, toxicity or improvement must
-  cite a specific number from the experimental record. Never state a result that is not
-  in the provided materials.
-* **Report units and replicates.** Concentrations in µg/mL; give mean ± SD and the number
-  of independent biological replicates.
+* **Quantitative claims only.** Every claim about a measured property, performance or
+  improvement must cite a specific number from the experimental record. Never state a
+  result that is not in the provided materials.
+* **Report units and uncertainty.** Use SI units, or the units used in the experimental
+  record, consistently throughout. Give the spread of repeated measurements
+  (e.g. mean ± SD) and the number of independent replicates or runs.
 * **Do not overstate.** Distinguish what was measured from what is hypothesised. Label
   mechanistic interpretations as hypotheses when they were not directly tested.
-* **Negative results matter.** Inactive compounds and failed conditions must be reported,
-  not omitted.
-* **Caveats must survive.** Contaminated plates, missing sequences, untraceable runs and
-  non-comparable concentration ranges must be stated in the text, not quietly dropped.
+* **Negative results matter.** Inactive samples, failed conditions and methods that did
+  not work must be reported, not omitted.
+* **Caveats must survive.** Limitations recorded in the experimental record, such as
+  failed or excluded runs, missing data, or measurements that cannot be directly
+  compared, must be stated in the text, not quietly dropped.
 * Use the past tense for what was done and observed; present tense for established facts.
 
 ## Chemical Notation
-* Write chemical names out in words; the `mhchem` package is not available, so do not use `\ce{...}`.
-* Peptide sequences are written in one-letter code in a fixed-width or upright font, with
-  the terminal modification stated, e.g. `KRGWWWHWRLMRKFFRL-NH2`.
-* Define every abbreviation at first use (MIC, MBC, AMP, FP, LPS, SD).
+* The `mhchem` package is not available, so do not use `\ce{...}`. Write chemical
+  formulas with ordinary subscripts (e.g. `H$_2$O`) and give compound names in words
+  or by their numbered label (e.g. compound **1**).
+* Write biopolymer sequences (peptides, nucleic acids) in standard one-letter code in a
+  fixed-width or upright font, stating any terminal modifications.
+* Define every abbreviation at first use, including common ones such as SD.
 
 ## Figures
 * Place figures with the standard `figure` environment. Captions go **below** figures.
 * Every figure must be referenced in the text as `Figure~\ref{fgr:example}`.
 * Use the label prefix `fgr:` for figures, `tbl:` for tables, `sch:` for schemes and
   `eqn:` for equations.
-* Figure captions must be self-contained: state what is plotted, the units, the error
-  bars and the number of replicates.
+* Figure captions must be self-contained: state what is plotted, the units, what the
+  error bars show and the number of replicates where applicable.
 * Include graphics with `\includegraphics`; PDF or PNG are preferred.
 
 ## Tables

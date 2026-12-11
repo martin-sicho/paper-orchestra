@@ -31,7 +31,11 @@ Acting like an orchestrated team of specialized agents, it handles outline gener
     *   A LaTeX distribution providing `pdflatex` and `bibtex` (e.g. TeX Live). The final PDF is built with `pdflatex`, `bibtex`, `pdflatex`, `pdflatex`.
     *   Only with `--use_plotting true`: the [draw.io desktop](https://github.com/jgraph/drawio-desktop) CLI, which renders the conceptual diagrams. It is looked up as `drawio` on the `PATH`, or set `DRAWIO_PATH`. On a machine without a display, install `xvfb-run` as well; it is used automatically when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
 
-3.  **Environment Variables**: Create a `.env` file in the root of the project.
+3.  **Environment Variables**: Create a `.env` file in the root of the project. The easiest way is to copy the provided example and fill in your keys:
+    ```bash
+    cp .env.example .env
+    ```
+    [`.env.example`](.env.example) is a complete, commented configuration for the e-infra (CERIT) OpenAI-compatible gateway, with placeholders instead of keys. `.env` is git-ignored; never commit real keys.
 
     Every model call, whatever the model name, goes through an OpenAI-compatible client, so `OPENAI_API_KEY` is required. Point `OPENAI_BASE_URL` at any OpenAI-compatible endpoint (leave it unset for the official OpenAI API). Several defaults and internal calls name Gemini models (e.g. `gemini-3.1-pro-preview`); set `OPENAI_DEFAULT_MODEL` to replace every model name starting with `gemini` with a model your endpoint serves.
     ```env
@@ -42,8 +46,9 @@ Acting like an orchestrated team of specialized agents, it handles outline gener
     # Optional: model used wherever a gemini-* model name is requested
     OPENAI_DEFAULT_MODEL=your_model
 
-    # Optional: literature search. Europe PMC needs no key; Semantic Scholar
-    # works without one but is heavily rate-limited.
+    # Optional: literature search. Semantic Scholar works without a key but is
+    # heavily rate-limited. (Europe PMC, if enabled in literature_search.json,
+    # needs no key.)
     SEMANTIC_SCHOLAR_API_KEY=your_semantic_scholar_api_key
 
     # Optional: only for the interactive demo, to email the result to yourself
@@ -70,12 +75,12 @@ Acting like an orchestrated team of specialized agents, it handles outline gener
 
 ## Dataset
 
-The dataset used for paper generation is **not included** in this code repository. It will be released separately at a later date.
+The dataset used in the paper is **not included** in this code repository. It will be released separately at a later date.
 Once available, you should download the dataset and place it under the `datasets/` directory.
 
-## Usage
+One complete set of example materials *is* included, in [`datasets/example/raw_materials/`](datasets/example/raw_materials), so the pipeline can be run straight after installation. **These materials are entirely invented.** The project, the model, the datasets, the compounds and every number in them were written to demonstrate the pipeline; none of it describes real research, and nothing generated from it is a scientific result. See [Quick start](#quick-start-run-the-included-example).
 
-You can run the paper generation pipeline using the provided bash script or directly via the Python CLI.
+## Usage
 
 ### Raw Materials
 The raw materials directory holds what you know about the research before any paper text exists. The pipeline treats it as the only source of truth: every claim and number in the generated paper must come from these files.
@@ -84,6 +89,7 @@ The raw materials directory holds what you know about the research before any pa
 raw_materials/
 ├── idea_sparse.md          # or idea_dense.md, see --idea_filename
 ├── experimental_log.md
+├── literature_search.json  # optional
 └── figures/                # optional
     ├── info.json
     ├── overview.png
@@ -95,8 +101,9 @@ raw_materials/
     *   *Dense*: the same content in full technical detail. Equations, loss functions and algorithms are written in LaTeX, and every variable is defined. In the paper this is about 1,100 words. It gives a more rigorous methods section.
 *   **Experimental log** (`experimental_log.md`; name set with `--experimental_log_filename`): Markdown compiling every result the paper may report:
     *   the experimental setup, datasets, metrics and baselines
-    *   raw numbers from the main experiments and ablations
+    *   raw numbers from the main experiments and ablations, as Markdown tables where they line up in a grid and as prose or bullet lists where they do not
     *   observations about any figures, written as plain factual statements
+    *   the caveats and negative results that must survive into the manuscript
 
     The writing agents copy numbers only from this file and drop reviewer suggestions that would need results not in it. Plots are made from the numbers here. Comparisons with other methods are claimed only if the log contains them.
 *   **Figures** (`figures/`, optional): existing figures (`.pdf`, `.png`, `.jpg`) to include in the paper, used only when running *without* `--use_plotting`. List them in `figures/info.json` so the writing agents know what each one shows; a figure not listed there is never referenced:
@@ -106,28 +113,68 @@ raw_materials/
     ]
     ```
     With `--use_plotting true` this folder is ignored. Every figure is then generated from the idea and experimental log: plots as matplotlib code, diagrams as draw.io files.
+*   **Literature search settings** (`literature_search.json`, optional): which databases the literature review agent searches, and field vocabulary for filtering out off-topic hits. Without this file only Semantic Scholar is searched and no field-specific vocabulary is used. Every key is optional; word lists can be JSON lists or space-separated strings, and keys starting with `_` are ignored. A commented example is in [`datasets/example/raw_materials/literature_search.json`](datasets/example/raw_materials/literature_search.json), part of the invented example materials, though the search settings themselves are real and usable:
+    ```json
+    {
+      "sources": ["europe_pmc", "semantic_scholar"],
+      "abbreviations": {"mic": ["minimum", "inhibitory", "concentration"]},
+      "subject_aliases": {"membrane": "bilayer lipid liposome vesicle"},
+      "method_terms": "machine learning neural network classifier"
+    }
+    ```
+    *   `sources`: databases to query: `semantic_scholar` (all fields) and/or `europe_pmc` (PubMed/MEDLINE and life-science preprints; recommended for biomedical work). When Europe PMC is enabled, it is also used to look up titles Semantic Scholar cannot resolve.
+    *   `abbreviations`: abbreviations mapped to the words they stand for, so that "MIC" in a query matches "minimum inhibitory concentration" in a title.
+    *   `subject_aliases`: a query word mapped to other names a relevant title may use instead, e.g. specific protein names for "viral".
+    *   `method_terms`: words that describe a technique rather than the topic *in your field*. A search hit must share a topic word with the query, not just a method word. For a biology paper that uses machine learning, list the machine learning vocabulary here; for a machine learning paper, leave it out.
 
-The materials should be self-contained. Don't include citations, URLs or references to figures and tables by number, and don't include text from a draft paper. The literature review agent finds and cites related work itself, and the LaTeX template and venue guidelines come from `--latex_template_dir`. See [`frontend/examples/cvpr_example.json`](frontend/examples/cvpr_example.json) for an example idea, experimental log and figure caption.
+The materials should be self-contained. Don't include citations, URLs or references to figures and tables by number, and don't include text from a draft paper. The literature review agent finds and cites related work itself, and the LaTeX template and venue guidelines come from `--latex_template_dir`.
 
-### Using the Bash Script
-```bash
-./paper_writing_cli.sh
-```
-The script runs one paper from the dataset (set `PAPER_ID` inside it) in the background with `nohup` and writes its log to `./paper_writing_<PAPER_ID>.log`.
+For a worked example of all of the above, see the (invented) materials in [`datasets/example/raw_materials/`](datasets/example/raw_materials), used by the commands below. See also [`frontend/examples/cvpr_example.json`](frontend/examples/cvpr_example.json) for a shorter example with a figure caption.
 
-### Using the Python CLI directly
+### Quick start: run the included example
+
+[`datasets/example/raw_materials/`](datasets/example/raw_materials) holds an invented project on predicting MIC values for *Staphylococcus aureus* with a graph neural network: both idea variants, an experimental log and a literature search config.
+
+> **The example data are made up.** No assay was run, no compound was measured and no model was trained. The datasets, performance numbers, ablations and the per-compound measurements in the experimental log were all written by hand so that the pipeline has something consistent to write about. A paper generated from them reads like a real one and reports nothing real; do not cite, publish or reuse its numbers.
+
+It ships no figures, so run it with `--use_plotting true` and the figures are drawn from the numbers in the experimental log:
+
 ```bash
 python paper_writing_cli.py \
-  --raw_materials_dir datasets/ \
+  --raw_materials_dir datasets/example/raw_materials \
   --latex_template_dir templates/acs \
-  --output_dir ./paper_output_ampevolve \
+  --output_dir ./paper_output_example \
+  --use_plotting true
+```
+
+The finished manuscript is written to `./paper_output_example/final_paper.pdf`, with its LaTeX sources in `./paper_output_example/latex_writeup/`. A full run makes thousands of model calls; expect it to take hours.
+
+### Using the Python CLI directly
+
+The same example with every option set explicitly. The model names are those of one OpenAI-compatible gateway; use whatever names your endpoint serves (`.env.example` lists the ones used during development):
+
+```bash
+python paper_writing_cli.py \
+  --raw_materials_dir datasets/example/raw_materials \
+  --latex_template_dir templates/acs \
+  --output_dir ./paper_output_example \
   --idea_filename idea_dense.md \
   --research_model_name agentic \
   --drafting_model_name kimi-k3.1-pro \
   --reflection_model_name thinker \
   --plotting_model_name glm-5.3-flash \
   --use_plotting true \
-  > ./paper_writing_ampevolve.log
+  > ./paper_writing_example.log 2>&1
+```
+
+Swapping `--idea_filename idea_dense.md` for the default `idea_sparse.md` is the difference between the dense and sparse settings described above.
+
+### Using the Bash Script
+
+[`paper_writing_cli.sh`](paper_writing_cli.sh) wraps the same command, runs it in the background with `nohup` and writes its log to `./paper_writing_<RUN_ID>.log`. As shipped it runs the example above; edit `RUN_ID`, `RAW_MATERIALS_DIR` and `TEMPLATE_DIR` at the top of the script to point at your own materials.
+
+```bash
+./paper_writing_cli.sh
 ```
 
 ### Key Arguments

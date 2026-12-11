@@ -5,3 +5,5 @@
 datasets/*
 paper_output*
 *.zip
+# Example raw materials are tracked
+!datasets/example/

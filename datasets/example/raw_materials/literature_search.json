@@ -1,0 +1,26 @@
+{
+  "_comment": "Example literature search settings for the example project in this folder (MIC prediction for Staphylococcus aureus). Copy into your own raw materials folder and adapt. Every key is optional; without this file only Semantic Scholar is searched and no field vocabulary is used. Keys starting with '_' are ignored. See the README, section 'Raw Materials'.",
+
+  "_sources": "Databases to query: semantic_scholar (all fields) and/or europe_pmc (PubMed/MEDLINE and life-science preprints).",
+  "sources": ["europe_pmc", "semantic_scholar"],
+
+  "_abbreviations": "Abbreviation -> the words it stands for, so a query saying 'MIC' matches a title saying 'minimum inhibitory concentration' and vice versa.",
+  "abbreviations": {
+    "mic": ["minimum", "inhibitory", "concentration"],
+    "amr": ["antimicrobial", "resistance"],
+    "mrsa": ["methicillin", "resistant", "staphylococcus", "aureus"],
+    "gnn": ["graph", "neural", "network"],
+    "qsar": ["quantitative", "structure", "activity", "relationship"]
+  },
+
+  "_subject_aliases": "Query word -> other names a relevant title may use instead. Add one when relevant papers are dropped as off-topic.",
+  "subject_aliases": {
+    "aureus": "staphylococcus staphylococcal mrsa usa300",
+    "inhibitory": "potency susceptibility antibacterial bactericidal microdilution",
+    "resistance": "resistant tolerance persister efflux",
+    "membrane": "bilayer lipid liposome vesicle micelle"
+  },
+
+  "_method_terms": "Words that describe a technique rather than the topic in this field. A search hit must share a topic word with the query, not just a method word. List machine learning words here for a biology paper that uses machine learning; leave them out for a machine learning paper.",
+  "method_terms": "machine learning deep neural network networks model models classifier classification regression prediction training feature features embedding transformer"
+}

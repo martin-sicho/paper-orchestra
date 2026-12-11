@@ -32,6 +32,8 @@ from utils.scholar_utils import (
     is_topically_relevant,
     content_terms,
     doi_from_record,
+    load_search_config,
+    SEARCH_CONFIG_FILENAME,
 )
 
 
@@ -114,8 +116,19 @@ class HybridLiteratureAgent:
             "conference_guidelines.md": conference_guidelines_path,
         }
         self.context_files = self._load_context_files()
-        # Paper discovery now queries Europe PMC / Semantic Scholar directly
-        # (see _discover_candidates), so no model-side search tool is needed.
+        # Paper discovery queries bibliographic APIs directly (see
+        # _discover_candidates), so no model-side search tool is needed. Which
+        # APIs, and the field vocabulary used to screen their hits, come from
+        # an optional literature_search.json next to the idea file.
+        search_config_path = os.path.join(
+            os.path.dirname(os.path.abspath(idea_path)), SEARCH_CONFIG_FILENAME
+        )
+        self.search_config = load_search_config(search_config_path)
+        if os.path.exists(search_config_path):
+            print(f" >> Literature search config: {search_config_path}")
+        print(
+            f" >> Literature search sources: {', '.join(self.search_config.sources)}"
+        )
 
         self.registry_lock = threading.Lock()
         self.print_lock = threading.Lock()
@@ -374,7 +387,9 @@ class HybridLiteratureAgent:
             # by the model still need to be looked up and verified.
             s2_data = cand.get("metadata") if isinstance(cand, dict) else None
             if not s2_data:
-                s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
+                s2_data = s2_title_search(
+                    cand_title, cand_year, cutoff_date, config=self.search_config
+                )
 
             if s2_data:
                 if not self._is_paper_allowed(s2_data, cutoff_date):
@@ -483,7 +498,7 @@ class HybridLiteratureAgent:
 
         prompt = f"""
         Write 3 short keyword queries for searching a scientific literature
-        database (Europe PMC / Semantic Scholar) on the topic below.
+        database on the topic below.
 
         SEARCH TASK: {task['focus']}
         CONTEXT FOR TASK: {task['context']}
@@ -522,7 +537,7 @@ class HybridLiteratureAgent:
     def _discover_candidates(self, task, outline, cutoff_date) -> List[CandidatePaper]:
         """Finds real candidate papers for a search task.
 
-        Queries Europe PMC and Semantic Scholar directly. The model's built-in
+        Queries the configured bibliographic APIs directly. The model's built-in
         Google Search is unavailable through an OpenAI-compatible endpoint, and
         asking the model to recall titles instead yields mostly papers that do
         not exist, which the downstream verification step then discards.
@@ -539,7 +554,10 @@ class HybridLiteratureAgent:
         for query in self._generate_search_queries(task, core_problem, cutoff_date):
             try:
                 hits = literature_search(
-                    query, limit=per_query, cutoff_date=cutoff_date
+                    query,
+                    limit=per_query,
+                    cutoff_date=cutoff_date,
+                    config=self.search_config,
                 )
             except Exception as e:
                 self._safe_print(f"      ⚠️ Search failed for '{query}': {e}")
@@ -558,7 +576,10 @@ class HybridLiteratureAgent:
                 # word keeps "deep learning antibiotic discovery" and drops
                 # "random forest classification of neuroimaging data".
                 if not is_topically_relevant(
-                    hit["title"], query, require_subject=True
+                    hit["title"],
+                    query,
+                    require_subject=True,
+                    config=self.search_config,
                 ):
                     self._safe_print(
                         f"      ✗ Off-topic, discarded: {hit['title'][:70]}"
@@ -599,7 +620,9 @@ class HybridLiteratureAgent:
             title = getattr(cand, "title", None) or (
                 cand.get("title") if isinstance(cand, dict) else None
             )
-            if title and is_topically_relevant(title, task["focus"]):
+            if title and is_topically_relevant(
+                title, task["focus"], config=self.search_config
+            ):
                 kept.append(cand)
             elif title:
                 self._safe_print(f"      ✗ Off-topic, discarded: {title[:70]}")
